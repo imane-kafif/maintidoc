@@ -22,3 +22,12 @@ DOC_ID = "SAN-MAN-001"
 DOC_VERSION = "1.1"   # la page de garde indique Revision 1.1
 DEFAULT_GROUPS = ["maintenance", "responsables"]
 EQUIPMENT_TYPE = "SAN-LAB-2000"
+
+# --- Etape 3 : limites et seuils ---
+MAX_RETRIEVAL = 2
+MAX_LLM_CALLS = 6
+MAX_MCP_CALLS = 3
+USE_RERANKER = os.getenv("USE_RERANKER", "1") == "1"
+RERANK_CANDIDATES = 10
+MIN_RERANK_SCORE = 0.05
+MIN_VECTOR_SCORE = 0.45
