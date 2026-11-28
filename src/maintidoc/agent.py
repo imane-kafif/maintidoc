@@ -9,9 +9,14 @@ from langgraph.graph import END, START, StateGraph
 from maintidoc import config
 from maintidoc.citations import validate_citations
 from maintidoc.schemas import AgentAnswer, Citation, LLMOut
+from maintidoc.vision import parse_obs, prepare_image
 
 PROMPT = yaml.safe_load(
-    (config.ROOT / "prompts" / "answer_v1.yaml").read_text(encoding="utf-8-sig")
+    (config.ROOT / "prompts" / "answer_v2.yaml").read_text(encoding="utf-8-sig")
+)
+
+VISION_PROMPT = yaml.safe_load(
+    (config.ROOT / "prompts" / "visual_analysis_v1.yaml").read_text(encoding="utf-8-sig")
 )
 
 ALARM_RE = re.compile(r"\bAL-\d{2}\b", re.I)
@@ -37,6 +42,7 @@ class AgentState(TypedDict, total=False):
     draft: Optional[dict]
     history: Optional[dict]
     ticket: Optional[dict]
+    visual_obs: Optional[dict]
     final: dict
 
 
@@ -102,6 +108,30 @@ def _final(**kw):
     return AgentAnswer(**kw).model_dump()
 
 
+def call_vlm(system, user, image_b64):
+    import ollama
+    r = ollama.chat(
+        model=config.OLLAMA_MODEL, format="json",
+        options={"temperature": 0, "num_ctx": 4096, "num_predict": 300},
+        messages=[{"role": "system", "content": system},
+                  {"role": "user", "content": user, "images": [image_b64]}])
+    return r["message"]["content"]
+
+
+def _obs_text(state):
+    o = state.get("visual_obs")
+    if not o or o.get("error"):
+        return "Aucune photographie analysee."
+    parts = ["qualite de l'image : " + o["image_quality"]]
+    if o["led_colors"]:
+        parts.append("couleur(s) de voyant allume : " + ", ".join(o["led_colors"]))
+    if o["alarm_code_visible"]:
+        parts.append("code lu sur l'image (non verifie) : " + o["alarm_code_visible"])
+    if o["readable_text"]:
+        parts.append("texte lu : " + " | ".join(o["readable_text"]))
+    return "\n".join(parts)
+
+
 # ---------- noeuds ----------
 
 def check_access(state):
@@ -118,7 +148,10 @@ def analyze(state):
     code = m.group(0).upper() if m else None
     ambiguous = (not code and AMBIGUOUS_RE.search(q)
                  and (state.get("image_path") or ASKS_CAUSE_RE.search(q)))
+    search_q = re.sub(r"[.?!]?\s*(pr[ée]pare|cr[ée]e|ouvre|g[ée]n[èe]re)\b[^.?!]*ticket[^.?!]*[.?!]?",
+                      "", q, flags=re.I).strip() or q
     return {
+        "search_query": search_q,
         "alarm_code": code,
         "equipment_id": config.EQUIPMENT_TYPE,
         "wants_ticket": bool(TICKET_RE.search(q)),
@@ -126,19 +159,50 @@ def analyze(state):
     }
 
 
+def see(state):
+    try:
+        img = prepare_image(state["image_path"])
+    except Exception as e:
+        msg = str(e) if isinstance(e, ValueError) else type(e).__name__
+        return {"visual_obs": {"error": msg}}
+    calls = state.get("llm_calls", 0) + 1
+    try:
+        obs = parse_obs(call_vlm(VISION_PROMPT["system"], VISION_PROMPT["user"], img))
+    except Exception as e:
+        obs = {"error": "vlm_" + type(e).__name__}
+    return {"visual_obs": obs, "llm_calls": calls}
+
+
 def clarify(state):
-    return {"final": _final(
-        status="needs_clarification",
-        answer=("Une photographie de voyant ne suffit pas a identifier la cause : "
-                "le code d'alarme et le modele sont necessaires (manuel SAN-MAN-001, section 4)."),
-        uncertainties=["Le code d'alarme n'est pas connu.", "Le modele et le contexte du panneau ne sont pas confirmes."],
-        clarification_question=("Pouvez-vous indiquer le code d'alarme affiche (par exemple AL-01), "
-                                "le modele de l'equipement et le contexte du panneau ?"))}
+    obs = state.get("visual_obs") or {}
+    answer = ("Une photographie de voyant ne suffit pas a identifier la cause : "
+              "le code d'alarme et le modele sont necessaires (manuel SAN-MAN-001, section 4).")
+    question = ("Pouvez-vous indiquer le code d'alarme affiche (par exemple AL-01), "
+                "le modele de l'equipement et le contexte du panneau ?")
+    unc = ["Le code d'alarme n'est pas connu.",
+           "Le modele et le contexte du panneau ne sont pas confirmes."]
+    if obs.get("error"):
+        unc.append("La photographie n'a pas pu etre analysee.")
+    elif obs:
+        if obs["led_colors"]:
+            answer += " Observation visuelle (non verifiee) : voyant " + ", ".join(obs["led_colors"]) + "."
+        if obs["image_quality"] == "illisible":
+            question = ("La photographie est illisible. Pouvez-vous en reprendre une plus nette "
+                        "du panneau, ou indiquer directement le code d'alarme ?")
+            unc.append("La photographie est illisible.")
+        elif obs["alarm_code_visible"]:
+            question = ("Je crois lire le code " + obs["alarm_code_visible"] + " sur la photographie, "
+                        "mais cette lecture n'est pas fiable. Pouvez-vous confirmer le code d'alarme "
+                        "affiche, ainsi que le modele de l'equipement ?")
+            unc.append("Code lu sur l'image, a confirmer : " + obs["alarm_code_visible"] + ".")
+    return {"final": _final(status="needs_clarification", answer=answer,
+                            uncertainties=unc, clarification_question=question)}
 
 
 def retrieve(state):
     n = state.get("retrieval_attempts", 0)
-    query = state["question"] if n == 0 else state["question"].rstrip(" ?") + " ?"
+    base = state.get("search_query") or state["question"]
+    query = base if n == 0 else base.rstrip(" ?") + " ?"
     results = run_search(query, state["user"]["groups"])
     return {"evidence": [c for c in results if _relevant(c)], "retrieval_attempts": n + 1}
 
@@ -162,6 +226,7 @@ def build_answer(state):
     ev_txt = "\n".join(f"[E{i}] (page {c['page']}, {c['element_id']}) {c['text']}"
                        for i, c in enumerate(ev, 1))
     user = (PROMPT["user"].replace("<<QUESTION>>", state["question"])
+            .replace("<<OBSERVATIONS>>", _obs_text(state))
             .replace("<<EVIDENCE>>", ev_txt))
     raw = call_llm(PROMPT["system"], user)
     out = None
@@ -220,6 +285,12 @@ def after_access(state):
     return "analyze" if state["route"] == "ok" else END
 
 def after_analyze(state):
+    if state.get("image_path") and state.get("llm_calls", 0) < config.MAX_LLM_CALLS:
+        return "see"
+    return state["route"]
+
+
+def after_see(state):
     return state["route"]
 
 def after_retrieve(state):
@@ -243,6 +314,7 @@ def build_graph():
     g.add_node("check_access", check_access)
     g.add_node("analyze", analyze)
     g.add_node("clarify", clarify)
+    g.add_node("see", see)
     g.add_node("retrieve", retrieve)
     g.add_node("history", history)
     g.add_node("answer", build_answer)
@@ -251,7 +323,9 @@ def build_graph():
 
     g.add_edge(START, "check_access")
     g.add_conditional_edges("check_access", after_access, {"analyze": "analyze", END: END})
-    g.add_conditional_edges("analyze", after_analyze, {"clarify": "clarify", "retrieve": "retrieve"})
+    g.add_conditional_edges("analyze", after_analyze,
+                            {"see": "see", "clarify": "clarify", "retrieve": "retrieve"})
+    g.add_conditional_edges("see", after_see, {"clarify": "clarify", "retrieve": "retrieve"})
     g.add_conditional_edges("retrieve", after_retrieve,
                             {"history": "history", "retrieve": "retrieve", "abstain": "abstain"})
     g.add_edge("history", "answer")
