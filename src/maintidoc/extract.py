@@ -63,6 +63,13 @@ def extract_all():
         items += text_chunks(page, i)
         items += table_row_chunks(page, i)
         items += figure_chunks(raw, i)
+        # Exclure le jeu de questions de test (page 7, tableau t2) : ce n'est pas du contenu documentaire
+    items = [
+        it for it in items
+        if not (it["page"] == 7 and it["element_id"].startswith("table_p7_t2_"))
+        and "Source attendue" not in it["text"]
+        and "Jeu de questions pour le RAG" not in it["text"]
+    ]
     for it in items:
         it.update({
             "doc_id": config.DOC_ID,
