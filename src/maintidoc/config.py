@@ -31,3 +31,9 @@ USE_RERANKER = os.getenv("USE_RERANKER", "1") == "1"
 RERANK_CANDIDATES = 10
 MIN_RERANK_SCORE = 0.05
 MIN_VECTOR_SCORE = 0.45
+
+# --- Etape 4 : MCP ---
+DB_PATH = ROOT / "storage" / "maintenance.sqlite"
+APPROVAL_SECRET = os.getenv("APPROVAL_SECRET", "")
+# groupes autorises par equipement (controle cote serveur MCP)
+EQUIPMENT_ACL = {"SAN-LAB-2000": ["maintenance", "responsables"]}

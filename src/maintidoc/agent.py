@@ -1,4 +1,4 @@
-﻿import json
+import json
 import re
 from functools import lru_cache
 from typing import Optional, TypedDict
@@ -35,6 +35,8 @@ class AgentState(TypedDict, total=False):
     llm_out: Optional[dict]
     verdict: str
     draft: Optional[dict]
+    history: Optional[dict]
+    ticket: Optional[dict]
     final: dict
 
 
@@ -55,6 +57,31 @@ def _llm():
 
 def call_llm(system, user):
     return _llm().invoke([("system", system), ("human", user)]).content
+
+
+import asyncio
+import sys
+
+
+def _mcp_call_sync(tool, args):
+    """Appelle un outil du serveur MCP (stdio). Remplace par un faux dans les tests."""
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    async def _go():
+        params = StdioServerParameters(
+            command=sys.executable, args=["-m", "maintidoc.mcp_server"],
+            env={**__import__("os").environ, "PYTHONPATH": str(config.ROOT / "src")})
+        async with stdio_client(params) as (r, w):
+            async with ClientSession(r, w) as s:
+                await s.initialize()
+                res = await s.call_tool(tool, args)
+                return json.loads(res.content[0].text)
+    return asyncio.run(_go())
+
+
+def mcp_call(tool, args):
+    return _mcp_call_sync(tool, args)
 
 
 # ---------- utilitaires ----------
@@ -117,8 +144,17 @@ def retrieve(state):
 
 
 def history(state):
-    # Etape 4 : appel MCP get_equipment_history / get_open_tickets (incremente mcp_calls)
-    return {}
+    u = state["user"]
+    args = {"user_id": u["id"], "user_groups": ",".join(u["groups"]),
+            "equipment_id": state.get("equipment_id") or config.EQUIPMENT_TYPE}
+    calls, hist = state.get("mcp_calls", 0), None
+    if calls < config.MAX_MCP_CALLS and (state.get("wants_ticket") or state.get("alarm_code")):
+        try:
+            hist = mcp_call("get_equipment_history", args)
+        except Exception as e:  # le serveur MCP ne doit pas faire tomber la reponse
+            hist = {"error": f"mcp_unavailable: {type(e).__name__}"}
+        calls += 1
+    return {"history": hist, "mcp_calls": calls}
 
 
 def build_answer(state):
