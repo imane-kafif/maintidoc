@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# MaintiDoc
+.env
+storage/
+data/extracted/
+*.sqlite
+*.db
