@@ -1,10 +1,10 @@
-﻿from maintidoc import agent
+from maintidoc import agent
 from maintidoc.approval import idempotency_key, make_token
 
 
-def prepare_draft(question, groups, user_id="demo"):
+def prepare_draft(question, groups, user_id="demo", image_path=None):
     """Execute le graphe puis prepare un BROUILLON. Aucun ticket n'est cree ici."""
-    st = agent.run(question, groups, user_id=user_id)
+    st = agent.run(question, groups, image_path=image_path, user_id=user_id)
     final = st["final"]
     if final["status"] != "answered":
         return {"final": final, "draft": None}
