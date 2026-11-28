@@ -228,3 +228,4 @@ storage/
 data/extracted/
 *.sqlite
 *.db
+data/test_photos/
